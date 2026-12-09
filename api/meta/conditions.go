@@ -40,7 +40,7 @@ const (
 	InvalidGithubCCRNReason        ConditionReason = "InvalidGithubCCRN"
 	UnmappedGithubCapabilityReason ConditionReason = "UnmappedGithubCapability"
 
-	// ServiceIdentity reference-validity reasons.
+	// ServiceIdentity reference validity reasons.
 	DanglingRoleRefReason   ConditionReason = "DanglingRoleRef"
 	ConnectorMismatchReason ConditionReason = "ConnectorMismatch"
 	RolesResolvedReason     ConditionReason = "RolesResolved"
