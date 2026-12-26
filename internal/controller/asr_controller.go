@@ -50,8 +50,10 @@ type ASRReconciler struct {
 	MaxConcurrentReconciles int
 
 	k8sClusterStore toolscache.Store
-	ghPhase         *github.Phase
-	recorder        events.EventRecorder
+	// wiredProviders records which providers had their watches registered in SetupWithManager.
+	wiredProviders map[pmmeta.ProviderType]bool
+	ghPhase        *github.Phase
+	recorder       events.EventRecorder
 }
 
 // +kubebuilder:rbac:groups=permission-manager.cloudoperators.dev,resources=applicationspecificroles,verbs=get;list;watch;update;patch
@@ -71,19 +73,10 @@ type ASRReconciler struct {
 func (r *ASRReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	r.recorder = mgr.GetEventRecorder("asr-controller")
 
-	clusterInformer, err := mgr.GetCache().GetInformer(context.Background(), &greenhousev1alpha1.Cluster{})
-	if err != nil {
-		return err
-	}
-	sharedInformer, ok := clusterInformer.(toolscache.SharedIndexInformer)
-	if !ok {
-		return errors.New("cluster informer does not implement SharedIndexInformer")
-	}
-	r.k8sClusterStore = sharedInformer.GetStore()
 	r.ghPhase = github.New(r.Client, r.AuditLog, r.Log)
 	r.ghPhase.APIReader = mgr.GetAPIReader()
 
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.ApplicationSpecificRole{}).
 		WithOptions(controller.Options{MaxConcurrentReconciles: r.MaxConcurrentReconciles}).
 		Watches(
@@ -96,28 +89,6 @@ func (r *ASRReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			handler.EnqueueRequestsFromMapFunc(r.enqueueASRsForConnectorBinding),
 		).
 		Watches(
-			&repoguardv1.GithubTeam{},
-			handler.EnqueueRequestsFromMapFunc(r.enqueueASRForGithubTeam),
-		).
-		Watches(
-			// Recover missing-org ASRs when the CR appears, and refresh ASRs that target an
-			// org whose labels/identity change (PM copies org labels & LDAP onto team CRs, so
-			// those must track org edits). Update fires only on label/spec.organization changes,
-			// never on repo-guard's status-only churn.
-			&repoguardv1.GithubOrganization{},
-			handler.EnqueueRequestsFromMapFunc(r.enqueueASRsForGithubOrganization),
-			builder.WithPredicates(predicate.Funcs{
-				CreateFunc:  func(event.CreateEvent) bool { return true },
-				UpdateFunc:  githubOrgTriggersReconcile,
-				DeleteFunc:  func(event.DeleteEvent) bool { return false },
-				GenericFunc: func(event.GenericEvent) bool { return false },
-			}),
-		).
-		Watches(
-			&greenhousev1alpha1.Cluster{},
-			handler.EnqueueRequestsFromMapFunc(r.enqueueASRsForCluster),
-		).
-		Watches(
 			// Re-enqueue the ASRs a ServiceIdentity references so they recompute subjects.
 			// Fires on Create/Delete and on spec.roles/spec.name change, not status churn.
 			&v1alpha1.ServiceIdentity{},
@@ -128,8 +99,61 @@ func (r *ASRReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				DeleteFunc:  func(event.DeleteEvent) bool { return true },
 				GenericFunc: func(event.GenericEvent) bool { return false },
 			}),
-		).
-		Complete(r)
+		)
+
+	// Provider watches are registered only for providers enabled at startup: watching a
+	// kind whose CRD is not installed (e.g. repo-guard or Greenhouse absent) keeps the
+	// source from syncing and the controller never starts.
+	r.wiredProviders = map[pmmeta.ProviderType]bool{}
+
+	if r.Cfg.Enabled(string(pmmeta.ProviderGithub)) {
+		b = b.
+			Watches(
+				&repoguardv1.GithubTeam{},
+				handler.EnqueueRequestsFromMapFunc(r.enqueueASRForGithubTeam),
+			).
+			Watches(
+				// Recover missing-org ASRs when the CR appears, and refresh ASRs that target an
+				// org whose labels/identity change (PM copies org labels & LDAP onto team CRs, so
+				// those must track org edits). Update fires only on label/spec.organization changes,
+				// never on repo-guard's status-only churn.
+				&repoguardv1.GithubOrganization{},
+				handler.EnqueueRequestsFromMapFunc(r.enqueueASRsForGithubOrganization),
+				builder.WithPredicates(predicate.Funcs{
+					CreateFunc:  func(event.CreateEvent) bool { return true },
+					UpdateFunc:  githubOrgTriggersReconcile,
+					DeleteFunc:  func(event.DeleteEvent) bool { return false },
+					GenericFunc: func(event.GenericEvent) bool { return false },
+				}),
+			)
+		r.wiredProviders[pmmeta.ProviderGithub] = true
+	}
+
+	if r.Cfg.Enabled(string(pmmeta.ProviderKubernetes)) {
+		clusterInformer, err := mgr.GetCache().GetInformer(context.Background(), &greenhousev1alpha1.Cluster{})
+		if err != nil {
+			return err
+		}
+		sharedInformer, ok := clusterInformer.(toolscache.SharedIndexInformer)
+		if !ok {
+			return errors.New("cluster informer does not implement SharedIndexInformer")
+		}
+		r.k8sClusterStore = sharedInformer.GetStore()
+		b = b.Watches(
+			&greenhousev1alpha1.Cluster{},
+			handler.EnqueueRequestsFromMapFunc(r.enqueueASRsForCluster),
+		)
+		r.wiredProviders[pmmeta.ProviderKubernetes] = true
+	}
+
+	return b.Complete(r)
+}
+
+// providerActive reports whether a provider is enabled in the current config and had its
+// watches wired at startup. A provider enabled only via a later config reload stays
+// inactive until the manager restarts, since its watches/informers do not exist.
+func (r *ASRReconciler) providerActive(p pmmeta.ProviderType) bool {
+	return r.wiredProviders[p] && r.Cfg.Enabled(string(p))
 }
 
 // Reconcile loads the ASR and routes to EnsureCreated or EnsureDeleted via the lifecycle engine.
@@ -141,7 +165,7 @@ func (r *ASRReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 func (r *ASRReconciler) EnsureCreated(ctx context.Context, obj lifecycle.RuntimeObject) (ctrl.Result, lifecycle.ReconcileResult, error) {
 	asr := obj.(*v1alpha1.ApplicationSpecificRole)
 
-	if r.Cfg.Enabled(string(pmmeta.ProviderGithub)) {
+	if r.providerActive(pmmeta.ProviderGithub) {
 		var errs []error
 		var problems github.GithubConfigProblems
 		var desiredOrgs []client.ObjectKey
@@ -175,7 +199,7 @@ func (r *ASRReconciler) EnsureCreated(ctx context.Context, obj lifecycle.Runtime
 		}
 	}
 
-	if r.Cfg.Enabled(string(pmmeta.ProviderKubernetes)) {
+	if r.providerActive(pmmeta.ProviderKubernetes) {
 		return r.reconcileKubernetes(ctx, asr)
 	}
 
@@ -186,7 +210,7 @@ func (r *ASRReconciler) EnsureCreated(ctx context.Context, obj lifecycle.Runtime
 func (r *ASRReconciler) EnsureDeleted(ctx context.Context, obj lifecycle.RuntimeObject) (ctrl.Result, lifecycle.ReconcileResult, error) {
 	asr := obj.(*v1alpha1.ApplicationSpecificRole)
 
-	if r.Cfg.Enabled(string(pmmeta.ProviderGithub)) {
+	if r.providerActive(pmmeta.ProviderGithub) {
 		var errs []error
 		for _, ref := range asr.Spec.ConnectorRefs {
 			cb := &v1alpha1.ConnectorBinding{}
@@ -204,7 +228,7 @@ func (r *ASRReconciler) EnsureDeleted(ctx context.Context, obj lifecycle.Runtime
 		}
 	}
 
-	if r.Cfg.Enabled(string(pmmeta.ProviderKubernetes)) {
+	if r.providerActive(pmmeta.ProviderKubernetes) {
 		return r.cleanUpKubernetes(ctx, asr)
 	}
 
@@ -308,6 +332,11 @@ func (r *ASRReconciler) reconcileAllASRs(ctx context.Context, _ client.Object) [
 		return nil
 	}
 	r.Cfg = newCfg
+	for _, p := range []pmmeta.ProviderType{pmmeta.ProviderGithub, pmmeta.ProviderKubernetes} {
+		if newCfg.Enabled(string(p)) && !r.wiredProviders[p] {
+			ctrl.LoggerFrom(ctx).Info("provider enabled in config but not wired at startup, restart required to activate it", "provider", p)
+		}
+	}
 
 	var list v1alpha1.ApplicationSpecificRoleList
 	if err := r.List(ctx, &list); err != nil {
