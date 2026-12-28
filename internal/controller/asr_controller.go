@@ -91,7 +91,7 @@ func (r *ASRReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return err
 	}
 
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.ApplicationSpecificRole{}).
 		WithOptions(controller.Options{MaxConcurrentReconciles: r.MaxConcurrentReconciles}).
 		Watches(
@@ -104,14 +104,20 @@ func (r *ASRReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			handler.EnqueueRequestsFromMapFunc(r.enqueueASRsForConnectorBinding),
 		).
 		Watches(
-			&repoguardv1.GithubTeam{},
-			handler.EnqueueRequestsFromMapFunc(r.enqueueASRForGithubTeam),
-		).
-		Watches(
 			&greenhousev1alpha1.Cluster{},
 			handler.EnqueueRequestsFromMapFunc(r.enqueueASRsForCluster),
-		).
-		Complete(r)
+		)
+
+	// Watch repo-guard kinds only when the github provider is enabled at startup: watching a kind
+	// whose CRD is not installed keeps the source from syncing and the controller never starts.
+	if r.Cfg.Enabled(string(pmmeta.ProviderGithub)) {
+		b = b.Watches(
+			&repoguardv1.GithubTeam{},
+			handler.EnqueueRequestsFromMapFunc(r.enqueueASRForGithubTeam),
+		)
+	}
+
+	return b.Complete(r)
 }
 
 // Reconcile loads the ASR and routes to EnsureCreated or EnsureDeleted via the lifecycle engine.
